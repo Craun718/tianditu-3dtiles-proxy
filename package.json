@@ -1,0 +1,22 @@
+{
+  "name": "tianditu-3dtiles",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.ts",
+    "test": "node app.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.8",
+    "hono": "4.13.19"
+  },
+  "packageManager": "pnpm@12.24.0",
+  "devDependencies": {
+    "@types/node": "22",
+    "typescript": "5.9.3"
+  }
+}

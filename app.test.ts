@@ -39,7 +39,7 @@ test('serves the global tileset and converts a compressed upstream tile to GLB',
   const tileUrl = new URL('http://localhost/tiles/6/101/21.json')
   const tile = (await (await app.request(tileUrl)).json()).root
   const response = await app.request(new URL(tile.content.uri, tileUrl))
-  assert.equal(upstreamRequests, 2)
+  assert.equal(upstreamRequests, 1)
   assert.equal(response.status, 200)
   assert.equal(response.headers.get('Content-Type'), 'model/gltf-binary')
   const glb = Buffer.from(await response.arrayBuffer())
@@ -168,7 +168,7 @@ test('advertises both hemispheres and enforces the configured maximum level', as
   for (const column of [0, 1]) assert.deepEqual(await heightRange(await app.request(`${mesh}/0/${column}/0.terrain`)), [0, 0])
 })
 
-test('maps southern and northern TMS rows and coalesces requests across formats', async () => {
+test('maps TMS coordinates and reuses decoded grids across serial format requests', async () => {
   const addresses: string[][] = []
   const payload = deflateSync(Buffer.alloc(150 ** 2 * 2))
   const app = createTerrainApp({
@@ -180,15 +180,65 @@ test('maps southern and northern TMS rows and coalesces requests across formats'
     },
   })
   for (const [hemisphere, column, row, tms] of [[0, 4, 31, 0], [1, 36, 0, 31]]) {
-    const responses = await Promise.all([
-      app.request(`${mesh}/5/${column}/${tms}.terrain`),
-      app.request(`${implicit}/${hemisphere}/5/4/${tms}.glb`),
-      app.request(`${implicit}/${hemisphere}/5/4/${tms}.subtree`),
-      app.request(`/tiles/5/${column}/${row}.json`),
-    ])
-    responses.forEach(response => assert.equal(response.status, 200))
+    for (const path of [
+      `/tiles/5/${column}/${row}.json`,
+      `${implicit}/${hemisphere}/5/4/${tms}.subtree`,
+      `${implicit}/${hemisphere}/5/4/${tms}.glb`,
+      `${mesh}/5/${column}/${tms}.terrain`,
+    ]) {
+      const response = await app.request(path)
+      assert.equal(response.status, 200)
+      const body = await response.arrayBuffer()
+      if (path.endsWith('.glb')) {
+        assert.equal(response.headers.get('Content-Length'), String(body.byteLength))
+      }
+    }
   }
   assert.deepEqual(addresses, [['6', '4', '31'], ['6', '36', '0']])
+})
+
+test('expires decoded grids 30 seconds after loading despite intervening hits', async t => {
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  let requests = 0
+  const payload = deflateSync(Buffer.alloc(150 ** 2 * 2))
+  const app = createTerrainApp({
+    token: 'test',
+    fetchTile: async () => {
+      requests++
+      return new Response(payload)
+    },
+  })
+  const path = '/tiles/6/101/21.json'
+  for (now of [0, 29_999]) assert.equal((await app.request(path)).status, 200)
+  assert.equal(requests, 1)
+  now = 30_000
+  assert.equal((await app.request(path)).status, 200)
+  assert.equal(requests, 2)
+})
+
+test('evicts the least recently used decoded grid at the 32 MiB budget', async () => {
+  const capacity = Math.floor(32 * 1024 * 1024 / (150 ** 2 * 4))
+  const fetched: string[] = []
+  const payload = deflateSync(Buffer.alloc(150 ** 2 * 2))
+  const app = createTerrainApp({
+    token: 'test',
+    fetchTile: async input => {
+      assert.ok(input instanceof URL)
+      fetched.push(input.searchParams.get('x')!)
+      return new Response(payload)
+    },
+  })
+  async function request(column: number) {
+    assert.equal((await app.request(`/tiles/8/${column}/0.json`)).status, 200)
+  }
+  for (let column = 0; column < capacity; column++) await request(column)
+  await request(0)
+  await request(capacity)
+  await request(0)
+  assert.equal(fetched.length, capacity + 1)
+  await request(1)
+  assert.deepEqual(fetched.slice(capacity), [String(capacity), '1'])
 })
 
 test('returns missing tiles without requesting ancestors', async () => {
@@ -218,6 +268,8 @@ test('returns missing tiles without requesting ancestors', async () => {
     const responses = await Promise.all(paths.map(path => app.request(path)))
     responses.forEach(response => assert.equal(response.status, 404))
     assert.deepEqual(seen, ['9/273/37'])
+    assert.equal((await app.request(paths[0])).status, 404)
+    assert.deepEqual(seen, ['9/273/37', '9/273/37'])
   }
 })
 

@@ -7,6 +7,8 @@ import type { Context } from 'hono'
 
 const radians = Math.PI / 180
 const skirtDepth = 100
+const gridCacheTtl = 30_000
+const gridCacheBudget = 32 * 1024 * 1024
 
 interface TerrainAppOptions {
   terrainMaxLevel?: number
@@ -14,6 +16,7 @@ interface TerrainAppOptions {
   fetchTile?: typeof fetch
 }
 
+// 内部使用全球列号，行号从北向南。第 0 级有东西两个半球瓦片。
 type TileAddress = [z: number, x: number, y: number]
 
 function parseAddress(z: string, x: string, y: string): TileAddress | undefined {
@@ -47,6 +50,7 @@ function externalTile(address: TileAddress, base: string) {
 function tileRoot(address: TileAddress) {
   const [z, x, y] = address
   const center = tileCenter(rectangle(...address))
+  // 子 tileset 继承父瓦片的变换，因此平移量是两个瓦片中心的差。
   const parentCenter = z === 0
     ? [0, 0, 0]
     : tileCenter(rectangle(z - 1, Math.floor(x / 2), Math.floor(y / 2)))
@@ -81,6 +85,19 @@ async function readPayload(response: Response) {
 const asset = { version: '1.1' }
 const flatGrid = new Float32Array(size ** 2)
 
+function glbResponse(c: Context, { chunks, byteLength }: ReturnType<typeof terrainGlb>) {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk)
+      controller.close()
+    },
+  })
+  return c.body(body, 200, {
+    'Content-Type': 'model/gltf-binary',
+    'Content-Length': String(byteLength),
+  })
+}
+
 export function createTerrainApp({
   token, fetchTile = globalThis.fetch, terrainMaxLevel = 14,
 }: TerrainAppOptions = {}) {
@@ -91,8 +108,12 @@ export function createTerrainApp({
   const rootAddresses: TileAddress[] = [[0, 0, 0], [0, 1, 0]]
   const pending = new Map<string, Promise<TileResult>>()
 
+  type DecodedTile = { status: 200; heights: Float32Array }
+  const gridCache = new Map<string, { tile: DecodedTile; expiresAt: number }>()
+  let cachedBytes = 0
+
   type TileResult =
-    | { status: 200; heights: Float32Array }
+    | DecodedTile
     | { status: 404 }
     | { status: 503 | 504 }
     | { status: 502; upstreamStatus?: number }
@@ -106,6 +127,7 @@ export function createTerrainApp({
         if (upstream.status === 404) return { status: 404 }
         return { status: 502, upstreamStatus: upstream.status }
       }
+      // 204 和空响应体都表示缺瓦片，由客户端决定如何处理。
       if (upstream.status === 204) return { status: 404 }
       const payload = await readPayload(upstream)
       if (payload.length === 0) return { status: 404 }
@@ -136,25 +158,12 @@ export function createTerrainApp({
     const address = parseAddress(z, x, y)
     if (!address) return c.notFound()
     const [level] = address
-    const respond = (heights: Float32Array) => {
-      if (extension === 'json') {
-        return c.json({ asset, geometricError: 2 * resolution(level), root: tileRoot(address) })
-      }
-      const { chunks, byteLength } = terrainGlb(rectangle(...address), heights, skirtDepth)
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          for (const chunk of chunks) controller.enqueue(chunk)
-          controller.close()
-        },
-      })
-      return c.body(body, 200, {
-        'Content-Type': 'model/gltf-binary',
-        'Content-Length': String(byteLength),
-      })
-    }
     const result = await sourceGrid(address)
-    if (result.status === 200) return respond(result.heights)
-    return upstreamError(c, result)
+    if (result.status !== 200) return upstreamError(c, result)
+    if (extension === 'json') {
+      return c.json({ asset, geometricError: 2 * resolution(level), root: tileRoot(address) })
+    }
+    return glbResponse(c, terrainGlb(rectangle(...address), result.heights, skirtDepth))
   })
 
   const meshPath = '/terrain/quantized-mesh'
@@ -178,6 +187,7 @@ export function createTerrainApp({
     const address = match && parseAddress(z, x, match[1])
     if (!address || address[0] > terrainMaxLevel) return c.notFound()
     const [level, column, tmsRow] = address
+    // Quantized Mesh 的 TMS 行号从南向北，回源前翻转。
     const northAddress: TileAddress = [level, column, 2 ** level - 1 - tmsRow]
     const result = await sourceGrid(northAddress)
     if (result.status !== 200) return upstreamError(c, result)
@@ -217,6 +227,7 @@ export function createTerrainApp({
     if (!implicit || implicit[0] > terrainMaxLevel || implicit[1] >= 2 ** implicit[0]) return c.notFound()
     const [level, localColumn, tmsRow] = implicit
     const rows = 2 ** level
+    // 隐式瓦片的列号以半球为起点，回源前换算成全球列号并翻转行号。
     const address: TileAddress = [level, Number(hemisphere) * rows + localColumn, rows - 1 - tmsRow]
     const result = await sourceGrid(address)
     if (result.status !== 200) return upstreamError(c, result)
@@ -226,8 +237,7 @@ export function createTerrainApp({
         'Content-Type': 'application/octet-stream',
       })
     }
-    const { chunks, byteLength } = terrainGlb(bounds, result.heights)
-    return c.body(Buffer.concat(chunks, byteLength), 200, { 'Content-Type': 'model/gltf-binary' })
+    return glbResponse(c, terrainGlb(bounds, result.heights))
   })
 
   return app
@@ -238,14 +248,45 @@ export function createTerrainApp({
     if (!token) return Promise.resolve({ status: 503 })
 
     const key = `${level}/${column}/${row}`
+    const cached = gridCache.get(key)
+    if (cached) {
+      gridCache.delete(key)
+      if (cached.expiresAt > performance.now()) {
+        // 刷新 LRU 顺序，过期时间仍从成功解码时起算。
+        gridCache.set(key, cached)
+        return Promise.resolve(cached.tile)
+      }
+      cachedBytes -= cached.tile.heights.byteLength
+    }
+
+    // 各入口共享正在进行的同坐标请求，失败后可重新回源。
     let tile = pending.get(key)
     if (!tile) {
       const host = `t${(column % 8 + row % 8) % 8}.tianditu.gov.cn`
       const url = new URL('/mapservice/swdx', `https://${host}`)
+      // 天地图的层级从 1 开始，本服务从 0 开始。
       url.search = new URLSearchParams({
         T: 'elv_c', x: String(column), y: String(row), l: String(level + 1), tk: token,
       }).toString()
-      tile = loadTile(url).finally(() => pending.delete(key))
+      tile = loadTile(url).then(result => {
+        if (result.status === 200) {
+          const now = performance.now()
+          for (const [cachedKey, entry] of gridCache) {
+            if (entry.expiresAt <= now) {
+              gridCache.delete(cachedKey)
+              cachedBytes -= entry.tile.heights.byteLength
+            }
+          }
+          for (const [cachedKey, entry] of gridCache) {
+            if (cachedBytes + result.heights.byteLength <= gridCacheBudget) break
+            gridCache.delete(cachedKey)
+            cachedBytes -= entry.tile.heights.byteLength
+          }
+          gridCache.set(key, { tile: result, expiresAt: now + gridCacheTtl })
+          cachedBytes += result.heights.byteLength
+        }
+        return result
+      }).finally(() => pending.delete(key))
       pending.set(key, tile)
     }
     return tile

@@ -17,7 +17,7 @@ pnpm start
 
 将仓库中的 `nginx.conf` 纳入 Nginx 的 `http` 块，例如放入已被加载的 `conf.d` 目录。示例监听 8080，连接同一主机的 Node 默认端口 3000。部署时可调整监听地址、上游地址和缓存路径，并确保 Nginx 能写入缓存目录。用 `nginx -t` 检查配置后重载。
 
-Nginx 按 URL 缓存成功的 tileset JSON 和 GLB，缓存有效期为 5 分钟。同一 URL 的并发冷请求通过缓存锁合并回源。客户端支持 gzip 时使用 level 1，响应包含 `Vary: Accept-Encoding`。细层 JSON 和 GLB 是两个 URL，分别首次请求时会检查上游，同一瓦片在 Node 中重叠的请求共用一次上游读取与解压。
+Nginx 按 URL 缓存成功的 tileset JSON 和 GLB，缓存有效期为 5 分钟。同一 URL 的并发冷请求通过缓存锁合并回源。客户端支持 gzip 时使用 level 1，响应包含 `Vary: Accept-Encoding`。Node 会合并同一源瓦片的并发读取，并在解码成功后将高程网格缓存 30 秒。缓存按最近最少使用顺序淘汰，高程数据预算为 32 MiB。
 
 在 CesiumJS 已有的 Viewer 中加载（直连 Node 时使用端口 3000）。
 
@@ -67,4 +67,4 @@ viewer.camera.setView({
 
 两种地形接口默认提供 0～14 级。可在 `.env` 中设置 `TERRAIN_MAX_LEVEL`，范围为 4～22 的整数。0～4 级使用零高程网格。细层遇到上游 404、204 或空响应时，服务返回 404，由客户端处理缺失瓦片。缺 Key、上游拒绝、超时和解码失败仍按原有错误状态返回。
 
-Nginx 对两种地形接口的清单、subtree 及二进制瓦片使用同样的 5 分钟成功响应缓存和并发回源锁。三条入口在同一坐标的上游读取重叠时共用请求和解压结果。
+Nginx 对两种地形接口的清单、subtree 及二进制瓦片使用同样的 5 分钟成功响应缓存和并发回源锁。独立网格、Quantized Mesh 和 GLB 地形在坐标统一换算后共享同一份高程网格，串行请求也可以命中 Node 缓存。

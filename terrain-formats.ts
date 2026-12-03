@@ -1,4 +1,4 @@
-import { ecef, gridEdges, size, tileCenter } from './terrain.ts'
+import { eccentricitySquared, gridEdges, size, tileCenter } from './terrain.ts'
 import type { Bounds } from './terrain.ts'
 
 const intervals = size - 1
@@ -10,43 +10,77 @@ function onQuantizedGrid(value: number) {
   return Math.round(value * quantization) / quantization
 }
 
+const uCoordinates = Float64Array.from({ length: size }, (_, col) => col / intervals)
+const vCoordinates = Float64Array.from({ length: size }, (_, row) => 1 - row / intervals)
+const quantizedU = uCoordinates.map(onQuantizedGrid)
+const quantizedV = vCoordinates.map(onQuantizedGrid)
+
 export function terrainMetadata(bounds: Bounds, heights: Float32Array, quantized = false) {
   const [west, south, east, north] = bounds.map(value => value * radians)
-  const minimum = Math.min(...heights)
-  const maximum = Math.max(...heights)
+  let minimum = Infinity
+  let maximum = -Infinity
+  for (const height of heights) {
+    minimum = Math.min(minimum, height)
+    maximum = Math.max(maximum, height)
+  }
+  const heightRange = maximum - minimum
+  const quantizeHeight = quantized && heightRange !== 0
   const center = tileCenter(bounds)
+  const [cx, cy, cz] = center
+  // 瓦片含负高程时缩小用于地平线剔除的椭球，使最低点也能参与计算。
   const cullingRadii = radii.map(radius => radius + Math.min(0, minimum))
-  const scaledCenter = center.map((value, axis) => value / cullingRadii[axis])
+  const [rx, ry, rz] = cullingRadii
+  const scaledCenter = [cx / rx, cy / ry, cz / rz]
   const norm = Math.hypot(...scaledCenter)
   const direction = scaledCenter.map(value => value / norm)
-  let radius = 0
+  const [dx, dy, dz] = direction
+
+  const u = quantized ? quantizedU : uCoordinates
+  const v = quantized ? quantizedV : vCoordinates
+  const cosLon = new Float64Array(size)
+  const sinLon = new Float64Array(size)
+  for (let col = 0; col < size; col++) {
+    const lon = west + (east - west) * u[col]
+    cosLon[col] = Math.cos(lon)
+    sinLon[col] = Math.sin(lon)
+  }
+
+  let radiusSquared = 0
   let horizonMagnitude = 0
   let canCull = true
-  for (let i = 0; i < heights.length; i++) {
-    const u = (i % size) / intervals
-    const v = 1 - Math.floor(i / size) / intervals
-    const point = ecef(
-      west + (east - west) * (quantized ? onQuantizedGrid(u) : u),
-      south + (north - south) * (quantized ? onQuantizedGrid(v) : v),
-      quantized && maximum !== minimum
-        ? minimum + (maximum - minimum) * onQuantizedGrid((heights[i] - minimum) / (maximum - minimum))
-        : heights[i],
-    )
-    radius = Math.max(radius, Math.hypot(...point.map((value, axis) => value - center[axis])))
-    if (!canCull) continue
-    const scaled = point.map((value, axis) => value / cullingRadii[axis])
-    const magnitude = Math.max(1, Math.hypot(...scaled))
-    const cosAlpha = Math.min(1, scaled.reduce((dot, value, axis) => dot + value * direction[axis], 0) / magnitude)
-    const denominator = (cosAlpha - Math.sqrt(Math.max(0, 1 - cosAlpha ** 2)) * Math.sqrt(magnitude ** 2 - 1)) / magnitude
-    if (denominator <= 1e-12) canCull = false
-    else horizonMagnitude = Math.max(horizonMagnitude, 1 / denominator)
+  for (let row = 0, i = 0; i < heights.length; row++) {
+    const lat = south + (north - south) * v[row]
+    const sinLat = Math.sin(lat)
+    const cosLat = Math.cos(lat)
+    const primeVertical = radii[0] / Math.sqrt(1 - eccentricitySquared * sinLat ** 2)
+    const polarRadius = primeVertical * (1 - eccentricitySquared)
+    for (let col = 0; col < size && i < heights.length; col++, i++) {
+      let height = heights[i]
+      if (quantizeHeight) height = minimum + heightRange * onQuantizedGrid((height - minimum) / heightRange)
+      const radial = (primeVertical + height) * cosLat
+      const x = radial * cosLon[col]
+      const y = radial * sinLon[col]
+      const z = (polarRadius + height) * sinLat
+      radiusSquared = Math.max(radiusSquared, (x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2)
+      if (!canCull) continue
+
+      const sx = x / rx
+      const sy = y / ry
+      const sz = z / rz
+      const magnitudeSquared = Math.max(1, sx * sx + sy * sy + sz * sz)
+      const magnitude = Math.sqrt(magnitudeSquared)
+      const cosAlpha = Math.min(1, (sx * dx + sy * dy + sz * dz) / magnitude)
+      const denominator = (cosAlpha - Math.sqrt(Math.max(0, 1 - cosAlpha ** 2)) * Math.sqrt(magnitudeSquared - 1)) / magnitude
+      if (denominator <= 1e-12) canCull = false
+      else horizonMagnitude = Math.max(horizonMagnitude, 1 / denominator)
+    }
   }
   return {
     minimum,
     maximum,
     center,
     // Allow for rounding to Float32 in local GLB positions.
-    sphere: [...center, radius + 1],
+    sphere: [...center, Math.sqrt(radiusSquared) + 1],
     // Hemisphere roots touch the 90° limit of the scaled-space culling formula.
     // Use a finite point far along the same ray to represent that limit.
     horizon: direction.map(value => value * (canCull ? horizonMagnitude : 1e15)),
@@ -89,30 +123,51 @@ const meshTopology = Buffer.alloc(4 + meshIndices.length * 2 + gridEdges.length 
   }
 }
 
+// U、V、高程各自连续存放。每列先取差分，再用 ZigZag 编码有符号差值。
+const meshUV = Buffer.alloc(vertexOrder.length * 4)
+{
+  let offset = 0
+  let previous = 0
+  for (const sample of vertexOrder) {
+    const value = Math.round(uCoordinates[sample % size] * quantization)
+    const delta = value - previous
+    offset = meshUV.writeUInt16LE((delta << 1) ^ (delta >> 31), offset)
+    previous = value
+  }
+  previous = 0
+  for (const sample of vertexOrder) {
+    const value = Math.round(vCoordinates[Math.floor(sample / size)] * quantization)
+    const delta = value - previous
+    offset = meshUV.writeUInt16LE((delta << 1) ^ (delta >> 31), offset)
+    previous = value
+  }
+}
+
 export function quantizedMesh(bounds: Bounds, heights: Float32Array) {
   const { minimum, maximum, center, sphere, horizon } = terrainMetadata(bounds, heights, true)
-  const vertices = Buffer.alloc(92 + vertexOrder.length * 6)
+  const headerLength = 92
+  const mesh = Buffer.alloc(headerLength + vertexOrder.length * 6 + meshTopology.length)
   let offset = 0
-  for (const value of center) offset = vertices.writeDoubleLE(value, offset)
-  offset = vertices.writeFloatLE(minimum, offset)
-  offset = vertices.writeFloatLE(maximum, offset)
-  for (const value of [...sphere, ...horizon]) offset = vertices.writeDoubleLE(value, offset)
-  offset = vertices.writeUInt32LE(vertexOrder.length, offset)
-  const components = [
-    (sample: number) => (sample % size) / intervals,
-    (sample: number) => 1 - Math.floor(sample / size) / intervals,
-    (sample: number) => maximum === minimum ? 0 : (heights[sample] - minimum) / (maximum - minimum),
-  ]
-  for (const component of components) {
+  for (const value of center) offset = mesh.writeDoubleLE(value, offset)
+  offset = mesh.writeFloatLE(minimum, offset)
+  offset = mesh.writeFloatLE(maximum, offset)
+  for (const value of [...sphere, ...horizon]) offset = mesh.writeDoubleLE(value, offset)
+  offset = mesh.writeUInt32LE(vertexOrder.length, offset)
+  offset += meshUV.copy(mesh, offset)
+  if (maximum === minimum) {
+    offset += vertexOrder.length * 2
+  } else {
+    const heightRange = maximum - minimum
     let previous = 0
     for (const sample of vertexOrder) {
-      const value = Math.round(component(sample) * quantization)
+      const value = Math.round((heights[sample] - minimum) / heightRange * quantization)
       const delta = value - previous
-      offset = vertices.writeUInt16LE((delta << 1) ^ (delta >> 31), offset)
+      offset = mesh.writeUInt16LE((delta << 1) ^ (delta >> 31), offset)
       previous = value
     }
   }
-  return Buffer.concat([vertices, meshTopology])
+  meshTopology.copy(mesh, offset)
+  return mesh
 }
 
 const properties = {
@@ -147,6 +202,7 @@ export function terrainSubtree(bounds: Bounds, heights: Float32Array, hasChildre
       properties: Object.fromEntries(Object.keys(properties).map((name, values) => [name, { values }])),
     }],
   }))
+  // Subtree 的 JSON 块用空格补齐到 8 字节边界，后面紧跟二进制元数据。
   const paddedLength = Math.ceil(json.length / 8) * 8
   const header = Buffer.alloc(24 + paddedLength, 32)
   header.write('subt')

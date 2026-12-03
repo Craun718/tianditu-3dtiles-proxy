@@ -4,10 +4,11 @@ import { unzip as unzipCallback } from 'node:zlib'
 
 export const size = 150
 const sampleCount = size * size
-const eccentricitySquared = 0.0066943799901413165
+export const eccentricitySquared = 0.0066943799901413165
 const unzip = promisify(unzipCallback)
 const littleEndian = endianness() === 'LE'
 
+// 顺时针遍历四边，每个角点只取一次，供服务端生成闭合裙边。
 const edge: number[] = []
 for (let i = 0; i < size - 1; i++) edge.push(i)
 for (let i = 0; i < size - 1; i++) edge.push(i * size + size - 1)
@@ -70,6 +71,7 @@ export async function decodeTerrain(compressed: Uint8Array) {
   if (data.length !== sampleCount * 2 && data.length !== sampleCount * 4) {
     throw new Error('Unexpected TianDiTu elevation grid size')
   }
+  // 每个高程采样是小端无符号 16 位整数或小端 32 位浮点数。
   const stride = data.length / sampleCount
   const heights = new Float32Array(sampleCount)
   for (let index = 0; index < heights.length; index++) {
@@ -106,6 +108,7 @@ for (let i = 0; i < size - 1; i++) {
 gridEdges.flat().forEach((index, i) => terrainIndices.writeUInt16LE(index, surfaceIndexBytes + i * 2))
 
 export function terrainGlb(bounds: Bounds, heights: Float32Array, skirtDepth?: number) {
+  // 省略裙边深度时只输出地表和边缘索引，由 Cesium 地形 Provider 生成裙边。
   const clientSkirts = skirtDepth === undefined
   const count = clientSkirts ? sampleCount : vertexCount
   const positionBytes = count * 12

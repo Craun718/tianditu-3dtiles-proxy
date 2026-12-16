@@ -217,8 +217,9 @@ test('expires decoded grids 30 seconds after loading despite intervening hits', 
   assert.equal(requests, 2)
 })
 
-test('evicts the least recently used decoded grid at the 32 MiB budget', async () => {
-  const capacity = Math.floor(32 * 1024 * 1024 / (150 ** 2 * 4))
+test('evicts the least recently used decoded grid at the 128 MiB budget', async t => {
+  t.mock.method(performance, 'now', () => 0)
+  const capacity = Math.floor(128 * 1024 * 1024 / (150 ** 2 * 4))
   const fetched: string[] = []
   const payload = deflateSync(Buffer.alloc(150 ** 2 * 2))
   const app = createTerrainApp({
@@ -230,7 +231,7 @@ test('evicts the least recently used decoded grid at the 32 MiB budget', async (
     },
   })
   async function request(column: number) {
-    assert.equal((await app.request(`/tiles/8/${column}/0.json`)).status, 200)
+    assert.equal((await app.request(`/tiles/10/${column}/0.json`)).status, 200)
   }
   for (let column = 0; column < capacity; column++) await request(column)
   await request(0)

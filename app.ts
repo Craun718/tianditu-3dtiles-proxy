@@ -8,7 +8,7 @@ import type { Context } from 'hono'
 const radians = Math.PI / 180
 const skirtDepth = 100
 const gridCacheTtl = 30_000
-const gridCacheBudget = 32 * 1024 * 1024
+const gridCacheBudget = 128 * 1024 * 1024 // 128MB
 
 interface TerrainAppOptions {
   terrainMaxLevel?: number

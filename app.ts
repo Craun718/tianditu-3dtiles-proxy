@@ -9,6 +9,11 @@ const radians = Math.PI / 180
 const skirtDepth = 100
 const gridCacheTtl = 30_000
 const gridCacheBudget = 128 * 1024 * 1024 // 128MB
+const terrainRequestHeaders = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  Accept: 'image/tile, application/octet-stream, */*;q=0.8',
+  'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+}
 
 interface TerrainAppOptions {
   terrainMaxLevel?: number
@@ -121,7 +126,11 @@ export function createTerrainApp({
   async function loadTile(url: URL): Promise<TileResult> {
     const signal = AbortSignal.timeout(10_000)
     try {
-      const upstream = await fetchTile(url, { signal, redirect: 'error' })
+      const upstream = await fetchTile(url, {
+        headers: terrainRequestHeaders,
+        signal,
+        redirect: 'error',
+      })
       if (!upstream.ok) {
         await upstream.body?.cancel()
         if (upstream.status === 404) return { status: 404 }

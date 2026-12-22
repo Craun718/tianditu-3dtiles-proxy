@@ -10,11 +10,15 @@ test('serves the global tileset and converts a compressed upstream tile to GLB',
   let upstreamRequests = 0
   const app = createTerrainApp({
     token: 'test-key',
-    fetchTile: async input => {
+    fetchTile: async (input, init) => {
       upstreamRequests++
       assert.ok(input instanceof URL)
       const url = input
       assert.equal(url.hostname, 't2.tianditu.gov.cn')
+      const headers = new Headers(init?.headers)
+      assert.match(headers.get('User-Agent') ?? '', /^Mozilla\/5\.0/)
+      assert.match(headers.get('Accept') ?? '', /image\/tile/)
+      assert.match(headers.get('Accept-Language') ?? '', /zh-CN/)
       assert.deepEqual(Object.fromEntries(url.searchParams), {
         T: 'elv_c', x: '101', y: '21', l: '7', tk: 'test-key',
       })

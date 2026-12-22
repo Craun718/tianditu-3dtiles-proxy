@@ -61,6 +61,28 @@ test('serves the global tileset and converts a compressed upstream tile to GLB',
   assert.ok(z > cz)
 })
 
+test('uses the fixed Tianditu shard when terrain balancing is disabled', async () => {
+  for (const [upstreamHost, expectedHost] of [
+    ['t5.tianditu.gov.cn', 't5.tianditu.gov.cn'],
+    ['tiles.example.com', 't0.tianditu.gov.cn'],
+  ]) {
+    const hosts: string[] = []
+    const app = createTerrainApp({
+      token: 'test-key',
+      loadBalance: false,
+      upstreamHost,
+      fetchTile: async input => {
+        assert.ok(input instanceof URL)
+        hosts.push(input.hostname)
+        return new Response(null, { status: 204 })
+      },
+    })
+    assert.equal((await app.request('/tiles/6/101/21.glb')).status, 404)
+    assert.equal((await app.request('/tiles/6/102/21.glb')).status, 404)
+    assert.deepEqual(hosts, [expectedHost, expectedHost])
+  }
+})
+
 test('rejects out-of-range tiles, missing credentials and malformed upstream data', async () => {
   const app = createTerrainApp()
   assert.equal((await app.request('/tiles/6/128/21.glb')).status, 404)

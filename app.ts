@@ -19,6 +19,8 @@ interface TerrainAppOptions {
   terrainMaxLevel?: number
   token?: string
   fetchTile?: typeof fetch
+  loadBalance?: boolean
+  upstreamHost?: string
 }
 
 // 内部使用全球列号，行号从北向南。第 0 级有东西两个半球瓦片。
@@ -105,10 +107,14 @@ function glbResponse(c: Context, { chunks, byteLength }: ReturnType<typeof terra
 
 export function createTerrainApp({
   token, fetchTile = globalThis.fetch, terrainMaxLevel = 14,
+  loadBalance = true, upstreamHost = 't0.tianditu.gov.cn',
 }: TerrainAppOptions = {}) {
   if (!Number.isInteger(terrainMaxLevel) || terrainMaxLevel < 4 || terrainMaxLevel > 22) {
     throw new RangeError('TERRAIN_MAX_LEVEL must be an integer from 4 to 22')
   }
+  const fixedUpstreamHost = /^t[0-7]\.tianditu\.gov\.cn$/i.test(upstreamHost)
+    ? upstreamHost
+    : 't0.tianditu.gov.cn'
   const app = new Hono()
   const rootAddresses: TileAddress[] = [[0, 0, 0], [0, 1, 0]]
   const pending = new Map<string, Promise<TileResult>>()
@@ -271,7 +277,9 @@ export function createTerrainApp({
     // 各入口共享正在进行的同坐标请求，失败后可重新回源。
     let tile = pending.get(key)
     if (!tile) {
-      const host = `t${(column % 8 + row % 8) % 8}.tianditu.gov.cn`
+      const host = loadBalance
+        ? `t${(column + row) % 8}.tianditu.gov.cn`
+        : fixedUpstreamHost
       const url = new URL('/mapservice/swdx', `https://${host}`)
       // 天地图的层级从 1 开始，本服务从 0 开始。
       url.search = new URLSearchParams({

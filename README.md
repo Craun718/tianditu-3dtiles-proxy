@@ -13,6 +13,8 @@ cp .env.example .env
 pnpm start
 ```
 
+高程瓦片默认按全球瓦片坐标分配到 `t0`–`t7`。设置 `TILE_LOAD_BALANCE=0` 后，使用 `TIANDITU_UPSTREAM_HOST` 指定的天地图分片域名，默认 `t0.tianditu.gov.cn`。
+
 ## Nginx 缓存与压缩
 
 将仓库中的 `nginx.conf` 纳入 Nginx 的 `http` 块，例如放入已被加载的 `conf.d` 目录。示例监听 8080，连接同一主机的 Node 默认端口 3000。部署时可调整监听地址、上游地址和缓存路径，并确保 Nginx 能写入缓存目录。用 `nginx -t` 检查配置后重载。
